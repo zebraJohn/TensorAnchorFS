@@ -23,6 +23,7 @@ tensor_anchor_fs/
                      SHA-256（未压缩原始字节）、嵌套结构编解码
   codec.py           zstd / none 压缩
   delta.py           XOR 位差分（bit-exact 还原）
+  transforms.py      byte-shuffle 字节平面重排（压缩前预处理，长度保持、可逆）
   packfile.py        固定容量 Packfile（pack_max_size 轮转）、per-tensor 模式
   aggregator.py      按张量大小分组（64KB / 4MB）、双缓冲 + 后台写线程、批量写入
   manifest.py        自包含 Manifest（内嵌锚点闭环）、checksum、临时文件+fsync+原子 rename
@@ -58,8 +59,10 @@ fs.close()
 ```
 
 可切换配置（同时用于消融实验）：`enable_dedup`、`enable_delta`、`enable_aggregation`、
-`codec`（`zstd`/`none`）、`delta_alpha`、`max_delta_chain`、`pack_max_size`、
-`buffer_flush_size`、`small_threshold`、`medium_threshold`。
+`codec`（`zstd`/`none`）、`delta_alpha`、`max_delta_chain`、`delta_transform`
+（`byteshuffle`/`none`）、`full_transform`（`none`/`byteshuffle`）、`pack_max_size`、
+`buffer_flush_size`、`small_threshold`、`medium_threshold`。锚点记录 `transform` 字段，旧数据库
+自动迁移。
 
 ## 与 plan.md 的对应
 
@@ -70,41 +73,74 @@ fs.close()
 - **哈希**：始终对未压缩原始字节计算；零拷贝视图；压缩只作用于物理存储形态（锚点记录 `codec`）。
 - **聚合**：大小分组、双缓冲、后台写线程、Packfile 固定容量轮转；崩溃/异常数据成为孤立区，
   由启动扫描/Compaction 回收。
+- **并行写路径**：阶段 A 并行哈希（`ThreadPoolExecutor`，hashlib/zstd 释放 GIL）、阶段 C
+  并行 FULL/DELTA 规划与压缩（`max_workers` 控制，结果保持输入顺序，布局确定性）；去重查询
+  批量加载一次索引哈希集合。
 - **FUSE**：未实现（仅 Linux/WSL2 可选，后续扩展）。
 
 ## 实验脚本
 
 ```bash
-# 阶段 0：数据特征测量（校准 alpha/K/阈值/Packfile 容量）
-D:/Anaconda/envs/times2d/python.exe scripts/measure_data_features.py --out results/phase0_measurement.json
+# 阶段 0：数据特征测量 + alpha 扫描（校准 alpha/K/阈值/Packfile 容量）
+D:/Anaconda/envs/times2d/python.exe scripts/measure_data_features.py \
+    --out results/phase0_measurement.json
+# 密集保存（每 1 步）场景
+D:/Anaconda/envs/times2d/python.exe scripts/measure_data_features.py \
+    --steps 40 --save-every 1 --delta-alpha 0.85 --out results/phase0_measurement_every1.json
 
-# 基线与消融实验
+# 基线与消融实验（可选 --alpha-sweep 0.7,0.8,0.85,0.9）
 D:/Anaconda/envs/times2d/python.exe scripts/benchmark.py --out results/benchmark.json
+D:/Anaconda/envs/times2d/python.exe scripts/benchmark.py \
+    --gap 1 --steps 30 --checkpoints 31 --delta-alpha 0.85 \
+    --alpha-sweep 0.7,0.8,0.85,0.9 --out results/benchmark_every1.json
 ```
 
-### 阶段 0 实测结论（`results/phase0_measurement.json`，小 Transformer + AdamW，每 10 步保存）
+### 阶段 0 实测结论（byte-shuffle + alpha 扫描）
 
-- 相邻 Checkpoint 所有张量均变化且无重复内容：**REF 命中率 ≈ 0%**（去重收益主要来自
-  冻结参数/共享权重/重存，而非连续训练步）。
-- 数值差分存在位不一致（**11.14% 元素 bit 不匹配**），验证必须用 XOR 位差分。
-- `alpha=0.7` 时 DELTA 选中率≈0%（XOR+zstd 压缩比中位数接近 1.0）：在真实训练步长下
-  XOR 差分压缩收益有限；若需增量收益，需按数据校准更高 `alpha`、更小保存间隔、更长训练
-  （权重趋于稳定）或后续加入字节平面重排（byte-shuffle）预处理。
-- 总存储：ours 32.3MB vs torch.save 35.7MB vs torch.save+zstd 32.4MB（≈压缩基线持平）。
+每 10 步保存（`results/phase0_measurement.json`）：
+- REF 命中率 ≈ 0%（连续训练张量全变化）；数值差分 11.14% 元素 bit 不一致 → 必须 XOR。
+- byte-shuffle 把 XOR 差分中位压缩比从 1.0 降到 0.9485；alpha 选中率：0.7→1.3%、
+  0.85→24.0%、0.9→35.2%、0.95→44.1%。
+- 总存储 ours 32.14MB vs torch.save 35.65MB vs torch.save+zstd 32.42MB（0.991，几近持平）。
 
-### Benchmark 摘要（`results/benchmark.json`，5 个 Checkpoint）
+每 1 步保存（`results/phase0_measurement_every1.json`，41 个 Checkpoint，alpha=0.85）：
+- byte-shuffle 差分中位比 0.907 vs 无变换 0.971；DELTA 选中率 41.3%
+  （alpha_sweep: 0.8→27.7%、0.9→48.1%、0.95→64.0%）。
+- 总存储 ours 178.77MB vs torch.save 227.04MB vs torch.save+zstd 206.32MB
+  （为压缩基线的 **0.8665，节省 13.4%**）。
+
+### Benchmark 摘要
+
+**5 个 Checkpoint、间隔 10 步（`results/benchmark.json`）**
 
 | scheme | bytes | files | write_s | load_s | ok |
 |---|---:|---:|---:|---:|---|
 | baseline_torch_save | 24,394,995 | 5 | 0.030 | 0.048 | True |
-| baseline_torch_save_zstd | 22,167,996 | 5 | 0.093 | 0.064 | True |
-| baseline_per_tensor | 24,347,652 | 498 | 0.185 | 1.454 | True |
-| baseline_dcp | 29,160,885 | 10 | 0.272 | 0.326 | True |
-| ours_A (dedup, 无 delta/聚合) | 22,499,310 | 378 | 1.010 | 1.553 | True |
-| ours_B (+delta) | 22,499,303 | 378 | 1.667 | 0.266 | True |
-| ours_C (全部开启) | 22,501,685 | 9 | 0.300 | 0.103 | True |
-| ours_Cprime (关闭压缩) | 24,648,750 | 9 | 0.209 | 0.084 | True |
-| ours_D (关闭去重/增量) | 22,501,686 | 9 | 0.195 | 0.105 | True |
+| baseline_torch_save_zstd | 22,167,996 | 5 | 0.109 | 0.069 | True |
+| baseline_per_tensor | 24,347,652 | 498 | 0.191 | 1.453 | True |
+| baseline_dcp | 29,160,885 | 10 | 0.287 | 0.324 | True |
+| ours_A (dedup, 无 delta/聚合) | 22,506,403 | 378 | 1.006 | 1.540 | True |
+| ours_B (+delta) | 22,426,929 | 378 | 1.684 | 0.270 | True |
+| ours_C (全部开启) | 22,429,342 | 9 | 0.318 | 0.110 | True |
+| ours_Cprime (关闭压缩) | 24,659,943 | 9 | 0.217 | 0.090 | True |
+| ours_D (关闭去重/增量) | 22,512,876 | 9 | 0.172 | 0.108 | True |
 
-所有方案恢复结果逐位验证通过（verified=True）。`ours_C` 与 `torch.save+zstd` 空间接近；
-时间开销主要来自每张量哈希、XOR 判定与 Manifest/SQLite 元数据（后续可并行化优化）。
+**31 个 Checkpoint、间隔 1 步（`results/benchmark_every1.json`，alpha=0.85 + α 扫描）**
+
+| scheme | bytes | files | write_s | load_s | ok |
+|---|---:|---:|---:|---:|---|
+| baseline_torch_save | 170,772,525 | 31 | 0.207 | 0.282 | True |
+| baseline_torch_save_zstd | 155,149,067 | 31 | 0.677 | 0.435 | True |
+| baseline_per_tensor | 170,438,272 | 3540 | 1.393 | 10.317 | True |
+| baseline_dcp | 180,797,487 | 62 | 1.526 | 1.938 | True |
+| ours_B (+delta，不聚合) | 141,139,649 | 2692 | 17.268 | 3.333 | True |
+| ours_C (全部开启, α=0.85) | 141,200,926 | 37 | 3.498 | 2.099 | True |
+| ours_C (α=0.7) | 155,276,068 | 37 | 2.814 | 0.879 | True |
+| ours_C (α=0.9) | 140,862,591 | 37 | 3.683 | 2.138 | True |
+| ours_D (关闭去重/增量) | 157,402,963 | 37 | 1.286 | 0.766 | True |
+
+所有方案恢复结果逐位验证通过（verified=True）。密集保存场景下，byte-shuffle XOR 增量 + 聚合
+使 `ours_C(α=0.85)` 空间为压缩基线的 **91.0%**、torch.save 的 82.7%，文件数 37 vs 3540。
+并行化后（`results/benchmark_every1_par4.json`，`max_workers=4`）`ours_C` 写入时间由
+3.50s 降到 **2.04s（1.7×）**，8 线程约 2.1s（收益饱和）；恢复路径未并行、仍含差分链重建
+开销（1.90s vs torch.save+zstd 0.40s），是后续可优化点。

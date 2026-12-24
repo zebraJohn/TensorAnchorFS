@@ -1,0 +1,137 @@
+{
+  "model": {
+    "vocab": 256,
+    "d_model": 128,
+    "n_layers": 2,
+    "max_seq": 32
+  },
+  "training": {
+    "steps": 30,
+    "gap": 1,
+    "tensors": 31,
+    "checkpoints": 31,
+    "logical_bytes_per_checkpoint": 5476926,
+    "logical_bytes_total": 169784728
+  },
+  "config": {
+    "delta_alpha": 0.85,
+    "max_delta_chain": 5,
+    "delta_transform": "byteshuffle",
+    "full_transform": "none",
+    "max_workers": 8,
+    "pack_max_size": 67108864,
+    "buffer_flush_size": 8388608
+  },
+  "schemes": {
+    "baseline_torch_save": {
+      "total_bytes": 170772525,
+      "file_count": 31,
+      "write_time_s": 0.1979,
+      "load_time_s": 0.2926,
+      "write_throughput_mb_s": 857.8,
+      "load_throughput_mb_s": 580.2,
+      "cpu_time_s": 2.3281,
+      "verified": true
+    },
+    "baseline_torch_save_zstd": {
+      "total_bytes": 155149067,
+      "file_count": 31,
+      "write_time_s": 0.6499,
+      "load_time_s": 0.4032,
+      "write_throughput_mb_s": 261.2,
+      "load_throughput_mb_s": 421.1,
+      "cpu_time_s": 3.1094,
+      "verified": true
+    },
+    "baseline_per_tensor": {
+      "total_bytes": 170438272,
+      "file_count": 3540,
+      "write_time_s": 1.3065,
+      "load_time_s": 9.0261,
+      "write_throughput_mb_s": 130.0,
+      "load_throughput_mb_s": 18.8,
+      "cpu_time_s": 4.2344,
+      "verified": true
+    },
+    "baseline_dcp": {
+      "total_bytes": 180797487,
+      "file_count": 62,
+      "write_time_s": 1.5021,
+      "load_time_s": 1.9597,
+      "write_throughput_mb_s": 113.0,
+      "load_throughput_mb_s": 86.6,
+      "cpu_time_s": 40.625,
+      "verified": true
+    },
+    "ours_A": {
+      "total_bytes": 157372529,
+      "file_count": 2692,
+      "write_time_s": 7.1591,
+      "load_time_s": 8.4249,
+      "write_throughput_mb_s": 23.7,
+      "load_throughput_mb_s": 20.2,
+      "cpu_time_s": 5.3281,
+      "verified": true,
+      "unique_anchors": 2658,
+      "full_records": 2658,
+      "delta_records": 0,
+      "dedup_refs": 851
+    },
+    "ours_B": {
+      "total_bytes": 141139640,
+      "file_count": 2692,
+      "write_time_s": 8.8634,
+      "load_time_s": 2.8023,
+      "write_throughput_mb_s": 19.2,
+      "load_throughput_mb_s": 60.6,
+      "cpu_time_s": 8.9531,
+      "verified": true,
+      "unique_anchors": 2658,
+      "full_records": 1504,
+      "delta_records": 1154,
+      "dedup_refs": 851
+    },
+    "ours_C": {
+      "total_bytes": 141200934,
+      "file_count": 37,
+      "write_time_s": 2.1065,
+      "load_time_s": 1.8691,
+      "write_throughput_mb_s": 80.6,
+      "load_throughput_mb_s": 90.8,
+      "cpu_time_s": 7.9844,
+      "verified": true,
+      "unique_anchors": 2658,
+      "full_records": 1504,
+      "delta_records": 1154,
+      "dedup_refs": 851
+    },
+    "ours_Cprime": {
+      "total_bytes": 172500493,
+      "file_count": 37,
+      "write_time_s": 1.349,
+      "load_time_s": 0.5257,
+      "write_throughput_mb_s": 125.9,
+      "load_throughput_mb_s": 323.0,
+      "cpu_time_s": 4.2344,
+      "verified": true,
+      "unique_anchors": 2658,
+      "full_records": 2658,
+      "delta_records": 0,
+      "dedup_refs": 851
+    },
+    "ours_D": {
+      "total_bytes": 157402961,
+      "file_count": 37,
+      "write_time_s": 1.1085,
+      "load_time_s": 0.6487,
+      "write_throughput_mb_s": 153.2,
+      "load_throughput_mb_s": 261.7,
+      "cpu_time_s": 3.9531,
+      "verified": true,
+      "unique_anchors": 2658,
+      "full_records": 2658,
+      "delta_records": 0,
+      "dedup_refs": 851
+    }
+  }
+}

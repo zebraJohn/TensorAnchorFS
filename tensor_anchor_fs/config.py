@@ -20,6 +20,8 @@ class Config:
     delta_alpha: float = 0.7
     max_delta_chain: int = 5
     enable_delta: bool = True
+    delta_transform: str = "byteshuffle"  # "none" | "byteshuffle" (applied before zstd)
+    full_transform: str = "none"          # "none" | "byteshuffle" (applied before zstd)
 
     # Dedup / aggregation / compression switches (also used for ablation)
     enable_dedup: bool = True

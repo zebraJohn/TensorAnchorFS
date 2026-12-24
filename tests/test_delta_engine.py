@@ -197,19 +197,32 @@ class TestDeltaChain:
 
     def test_special_values_bit_exact_through_engine(self, tmp_path):
         fs = make_fs(tmp_path, max_delta_chain=5)
-        base = torch.tensor(
-            [0.0, -0.0, float("inf"), float("-inf"), float("nan"), 1e-40, -1e-40, 3.0] * 32,
-            dtype=torch.float32,
-        )
-        target = base.clone()
-        target[0] = 1e-45
-        target[5] = -0.0
-        target[-1] = 3.0000002
+        g = torch.Generator().manual_seed(7)
+        base = torch.randn(1024, generator=g)
+        target = perturb(base, 1e-4, seed=8)
+        specials = {
+            0: 0.0,
+            1: -0.0,
+            2: float("inf"),
+            3: float("-inf"),
+            4: float("nan"),
+            5: 1e-40,
+            6: -1e-40,
+            7: float(torch.finfo(torch.float32).max),
+            8: float(torch.finfo(torch.float32).tiny) * 0.5,  # subnormal
+        }
+        for i, v in specials.items():
+            base[i] = v
+            target[i] = v if i % 2 == 0 else -v  # change some special values too
+        target[4] = float("nan")  # NaN payload bits must round-trip
+        target[9] = 0.0
         fs.save("c1", {"w": base})
         s2 = fs.save("c2", {"w": target})
         assert s2.delta_count == 1
         loaded = fs.load("c2")["w"]
-        assert bytes(loaded.view(torch.uint8).numpy()) == bytes(target.view(torch.uint8).numpy())
+        assert bytes(loaded.reshape(-1).view(torch.uint8).numpy()) == bytes(
+            target.reshape(-1).view(torch.uint8).numpy()
+        )
         assert bits_equal(fs.load("c1")["w"], base)
         fs.close()
 

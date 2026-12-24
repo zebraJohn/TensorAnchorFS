@@ -42,6 +42,7 @@ from tensor_anchor_fs.tensors import (  # noqa: E402
     raw_tensor_bytes_view,
     tensor_content_hash,
 )
+from tensor_anchor_fs.transforms import apply_transform  # noqa: E402
 
 
 def flatten_state(state: dict) -> dict[str, torch.Tensor]:
@@ -97,6 +98,9 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--delta-alpha", type=float, default=0.7)
     ap.add_argument("--max-chain", type=int, default=5)
+    ap.add_argument("--delta-transform", default="byteshuffle", choices=["none", "byteshuffle"])
+    ap.add_argument("--full-transform", default="none", choices=["none", "byteshuffle"])
+    ap.add_argument("--alpha-grid", default="0.5,0.6,0.7,0.75,0.8,0.85,0.9,0.95")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--out", default="results/phase0_measurement.json")
     args = ap.parse_args()
@@ -121,7 +125,10 @@ def main() -> None:
         enable_delta=True,
         delta_alpha=args.delta_alpha,
         max_delta_chain=args.max_chain,
+        delta_transform=args.delta_transform,
+        full_transform=args.full_transform,
     )
+    alpha_grid = sorted({float(x) for x in args.alpha_grid.split(",") if x.strip()})
     fs = TensorAnchorFS(Path(tmp_dir.name) / "store", config=cfg)
     zc = zstandard.ZstdCompressor(level=cfg.compression_level)
 
@@ -169,9 +176,26 @@ def main() -> None:
     total_num_elems = 0
     total_num_mism = 0
     duplicate_hash_in_ckpt: list[int] = []
-    alpha_grid = [0.3, 0.5, 0.6, 0.7, 0.8, 0.9]
-    alpha_hits = {str(a): 0 for a in alpha_grid}
+    alpha_hits = {a: 0 for a in alpha_grid}
+    alpha_est = {a: {"delta_selected": 0, "stored_bytes": 0, "full_bytes": 0} for a in alpha_grid}
     changed_total = 0
+    ratio_none_all: list[float] = []
+    ratio_tr_all: list[float] = []
+    level = cfg.compression_level
+
+    def measure_delta(prev_raw: str | bytes, cur_raw: str | bytes, itemsize: int):
+        full = compress(cur_raw, "zstd", level)
+        xor_raw = xor_bytes(prev_raw, cur_raw)
+        xor_none = compress(xor_raw, "zstd", level)
+        if args.delta_transform == "none":
+            xor_tr = xor_none
+        else:
+            xor_tr = compress(
+                apply_transform(xor_raw, itemsize, args.delta_transform), "zstd", level
+            )
+        ratio_tr = len(xor_tr) / len(full) if len(full) else 1.0
+        ratio_none = len(xor_none) / len(full) if len(full) else 1.0
+        return full, xor_tr, ratio_tr, ratio_none
 
     for i in range(1, len(histories)):
         prev = flatten_state(histories[i - 1])
@@ -181,6 +205,7 @@ def main() -> None:
         changed = 0
         delta_chosen = 0
         ratios: list[float] = []
+        ratios_none: list[float] = []
         hashes = []
         for key, t_cur in cur.items():
             dtype = dtype_name(t_cur.dtype)
@@ -197,19 +222,32 @@ def main() -> None:
             if t_prev is None or t_prev.dtype != t_cur.dtype or t_prev.shape != t_cur.shape:
                 changed += 1
                 ratios.append(1.0)
+                ratios_none.append(1.0)
+                full = compress(cur_raw, "zstd", level)
+                for a in alpha_grid:
+                    alpha_est[a]["full_bytes"] += len(full)
+                    alpha_est[a]["stored_bytes"] += len(full)
                 continue
             prev_raw = bits_from_tensor(t_prev)
             if prev_raw == cur_raw:
                 unchanged += 1
                 continue
             changed += 1
-            full = compress(cur_raw, "zstd", cfg.compression_level)
-            xor = compress(xor_bytes(prev_raw, cur_raw), "zstd", cfg.compression_level)
-            ratio = len(xor) / len(full) if len(full) else 1.0
+            full, xor_tr, ratio, ratio_none = measure_delta(
+                prev_raw, cur_raw, t_cur.element_size()
+            )
             ratios.append(ratio)
+            ratios_none.append(ratio_none)
+            ratio_tr_all.append(ratio)
+            ratio_none_all.append(ratio_none)
             for a in alpha_grid:
+                alpha_est[a]["full_bytes"] += len(full)
                 if ratio < a:
-                    alpha_hits[str(a)] += 1
+                    alpha_hits[a] += 1
+                    alpha_est[a]["delta_selected"] += 1
+                    alpha_est[a]["stored_bytes"] += len(xor_tr)
+                else:
+                    alpha_est[a]["stored_bytes"] += len(full)
             if ratio < args.delta_alpha:
                 delta_chosen += 1
             ne, nm = numeric_delta_mismatches(t_prev, t_cur)
@@ -227,6 +265,9 @@ def main() -> None:
                 "ref_hit_rate": round(unchanged / n, 4) if n else 0.0,
                 "delta_selected": delta_chosen,
                 "delta_ratio_median": round(statistics.median(ratios), 4) if ratios else None,
+                "delta_ratio_no_transform_median": round(statistics.median(ratios_none), 4)
+                if ratios_none
+                else None,
                 "delta_ratio_p25": round(sorted(ratios)[len(ratios) // 4], 4) if ratios else None,
                 "delta_ratio_p75": round(sorted(ratios)[(3 * len(ratios)) // 4], 4) if ratios else None,
             }
@@ -247,6 +288,30 @@ def main() -> None:
     suggested_pack = 64 * 1024 * 1024
     while suggested_pack < 2 * median_torch_zstd and suggested_pack < 1024 * 1024 * 1024:
         suggested_pack *= 2
+
+    # ---- alpha sweep: delta selection and estimated storage per alpha -----
+    alpha_sweep = []
+    for a in alpha_grid:
+        est = alpha_est[a]
+        alpha_sweep.append(
+            {
+                "alpha": a,
+                "delta_selected": est["delta_selected"],
+                "delta_selection_rate": round(est["delta_selected"] / max(1, changed_total), 4),
+                "estimated_stored_bytes_changed": est["stored_bytes"],
+                "estimated_full_zstd_bytes_changed": est["full_bytes"],
+                "estimated_ratio_vs_full_zstd": round(
+                    est["stored_bytes"] / max(1, est["full_bytes"]), 4
+                ),
+            }
+        )
+    recommended_alpha = next(
+        (a for a in alpha_grid if alpha_est[a]["delta_selected"] / max(1, changed_total) >= 0.5),
+        None,
+    )
+    if recommended_alpha is None:
+        nonzero = [a for a in alpha_grid if alpha_est[a]["delta_selected"] > 0]
+        recommended_alpha = max(nonzero) if nonzero else args.delta_alpha
 
     result = {
         "model": {
@@ -269,7 +334,19 @@ def main() -> None:
             sum(t["delta_selected"] for t in transitions) / max(1, changed_total), 4
         ),
         "alpha_curve": {
-            a: round(alpha_hits[a] / max(1, changed_total), 4) for a in alpha_hits
+            str(a): round(alpha_hits[a] / max(1, changed_total), 4) for a in alpha_hits
+        },
+        "alpha_sweep": alpha_sweep,
+        "transform_comparison": {
+            "delta_transform": args.delta_transform,
+            "full_transform": args.full_transform,
+            "median_delta_ratio_with_transform": round(statistics.median(ratio_tr_all), 4)
+            if ratio_tr_all
+            else None,
+            "median_delta_ratio_without_transform": round(statistics.median(ratio_none_all), 4)
+            if ratio_none_all
+            else None,
+            "changed_tensors_measured": changed_total,
         },
         "numeric_delta_exactness": {
             "elements_compared": total_num_elems,
@@ -306,13 +383,20 @@ def main() -> None:
         },
         "suggestions": {
             "delta_alpha": args.delta_alpha,
+            "recommended_alpha": recommended_alpha,
+            "recommended_alpha_reason": (
+                "smallest alpha in grid whose delta selection covers >= 50% of changed tensors"
+                if recommended_alpha != args.delta_alpha or alpha_est.get(recommended_alpha, {}).get("delta_selected", 0) > 0
+                else "no alpha in grid selects delta; keeping configured delta_alpha"
+            ),
+            "delta_transform": args.delta_transform,
+            "full_transform": args.full_transform,
             "max_delta_chain": args.max_chain,
             "pack_max_size": suggested_pack,
             "small_threshold": cfg.small_threshold,
             "medium_threshold": cfg.medium_threshold,
             "notes": [
-                "alpha: choose from alpha_curve where delta selection covers most changed tensors "
-                "while keeping per-tensor ratio comfortably below threshold",
+                "alpha_sweep: trade delta selection rate against estimated stored bytes and restore-chain overhead",
                 "pack_max_size: >= 2x median compressed checkpoint size, clamped to [64MB, 1GB]",
                 "small/medium thresholds: bucket by tensor_sizes quantiles if distribution skews",
             ],
@@ -326,6 +410,16 @@ def main() -> None:
     print(f"checkpoints: {len(histories)}  tensors/ckpt: {len(flatten_state(histories[0]))}")
     print(f"REF hit rate overall: {result['ref_hit_rate_overall']}")
     print(f"DELTA selection rate: {result['delta_selection_rate']}  alpha_curve: {result['alpha_curve']}")
+    tc = result["transform_comparison"]
+    print(f"delta transform {tc['delta_transform']}: median ratio "
+          f"{tc['median_delta_ratio_with_transform']} vs no-transform "
+          f"{tc['median_delta_ratio_without_transform']}")
+    print("alpha_sweep:")
+    for row in alpha_sweep:
+        print(f"  alpha={row['alpha']:<5} selected={row['delta_selected']:5d} "
+              f"({row['delta_selection_rate']*100:5.1f}%)  "
+              f"est_ratio_vs_full={row['estimated_ratio_vs_full_zstd']}")
+    print(f"recommended_alpha: {recommended_alpha}")
     print(f"numeric-delta bit mismatches: {total_num_mism}/{total_num_elems} "
           f"({result['numeric_delta_exactness']['mismatch_pct']}%)")
     print(f"tensor size classes: {class_tensors}  bytes: {class_bytes}")

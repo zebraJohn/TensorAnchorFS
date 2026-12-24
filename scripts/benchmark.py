@@ -323,6 +323,10 @@ def main() -> None:
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--delta-alpha", type=float, default=0.7)
     ap.add_argument("--max-chain", type=int, default=5)
+    ap.add_argument("--delta-transform", default="byteshuffle", choices=["none", "byteshuffle"])
+    ap.add_argument("--full-transform", default="none", choices=["none", "byteshuffle"])
+    ap.add_argument("--max-workers", type=int, default=4)
+    ap.add_argument("--alpha-sweep", default="", help="comma list, e.g. 0.7,0.8,0.85,0.9 (ours_C only)")
     ap.add_argument("--skip-dcp", action="store_true")
     ap.add_argument("--out", default="results/benchmark.json")
     args = ap.parse_args()
@@ -334,6 +338,9 @@ def main() -> None:
     base_cfg = dict(
         delta_alpha=args.delta_alpha,
         max_delta_chain=args.max_chain,
+        delta_transform=args.delta_transform,
+        full_transform=args.full_transform,
+        max_workers=args.max_workers,
         pack_max_size=64 * 1024 * 1024,
         buffer_flush_size=8 * 1024 * 1024,
     )
@@ -362,6 +369,20 @@ def main() -> None:
             cfg = dict(base_cfg)
             cfg.update(over)
             schemes[name] = eval_ours(states, work / name, logical, cfg, args.gap)
+
+        if args.alpha_sweep.strip():
+            alphas = sorted({float(x) for x in args.alpha_sweep.split(",") if x.strip()})
+            for alpha in alphas:
+                name = f"ours_C_alpha_{alpha:g}"
+                cfg = dict(base_cfg)
+                cfg.update(
+                    enable_dedup=True,
+                    enable_delta=True,
+                    enable_aggregation=True,
+                    codec="zstd",
+                    delta_alpha=alpha,
+                )
+                schemes[name] = eval_ours(states, work / name, logical, cfg, args.gap)
     finally:
         import shutil
 

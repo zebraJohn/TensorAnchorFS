@@ -58,6 +58,11 @@ def dtype_from_name(name: str) -> torch.dtype:
     return dt
 
 
+def dtype_element_size(dtype: str | torch.dtype) -> int:
+    dt = dtype_from_name(dtype) if isinstance(dtype, str) else dtype
+    return int(torch.empty(0, dtype=dt).element_size())
+
+
 def tensor_from_bytes(data: bytes | bytearray | memoryview, dtype: str | torch.dtype, shape) -> torch.Tensor:
     dt = dtype_from_name(dtype) if isinstance(dtype, str) else dtype
     raw = bytes(data)

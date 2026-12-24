@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS tensor_anchor (
     offset INTEGER NOT NULL,
     length INTEGER NOT NULL,
     codec TEXT NOT NULL,
+    transform TEXT NOT NULL DEFAULT 'none',
     base_hash TEXT,
     delta_hash TEXT,
     chain_len INTEGER NOT NULL DEFAULT 0
@@ -47,7 +48,7 @@ CREATE TABLE IF NOT EXISTS checkpoint_tensor (
 
 _ANCHOR_COLUMNS = (
     "content_hash, dtype, shape, data_size, storage_type, pack_id, offset, "
-    "length, codec, base_hash, delta_hash, chain_len"
+    "length, codec, transform, base_hash, delta_hash, chain_len"
 )
 
 
@@ -62,6 +63,14 @@ class IndexManager:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_SCHEMA)
+            cols = {
+                r[1]
+                for r in self._conn.execute("PRAGMA table_info(tensor_anchor)").fetchall()
+            }
+            if "transform" not in cols:  # migrate pre-transform databases
+                self._conn.execute(
+                    "ALTER TABLE tensor_anchor ADD COLUMN transform TEXT NOT NULL DEFAULT 'none'"
+                )
             self._conn.commit()
 
     # -- internal ----------------------------------------------------------
@@ -77,6 +86,7 @@ class IndexManager:
             rec.offset,
             rec.length,
             rec.codec,
+            rec.transform,
             rec.base_hash,
             rec.delta_hash,
             rec.chain_len,
@@ -106,7 +116,7 @@ class IndexManager:
         anchors = manifest.get("anchors", {})
         conn.executemany(
             f"INSERT OR REPLACE INTO tensor_anchor ({_ANCHOR_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [self._anchor_row(AnchorRecord.from_dict(anchors[h])) for h in anchors],
         )
 

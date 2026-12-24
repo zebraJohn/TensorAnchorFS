@@ -30,6 +30,7 @@ _ANCHOR_FIELDS = (
     "offset",
     "length",
     "codec",
+    "transform",
     "base_hash",
     "delta_hash",
     "chain_len",
@@ -51,6 +52,7 @@ class AnchorRecord:
     offset: int
     length: int
     codec: str = "none"
+    transform: str = "none"
     base_hash: str | None = None
     delta_hash: str | None = None
     chain_len: int = 0
@@ -71,6 +73,7 @@ class AnchorRecord:
             offset=int(data["offset"]),
             length=int(data["length"]),
             codec=data.get("codec", "none"),
+            transform=data.get("transform", "none"),
             base_hash=data.get("base_hash"),
             delta_hash=data.get("delta_hash"),
             chain_len=int(data.get("chain_len", 0)),

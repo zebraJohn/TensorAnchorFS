@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -34,12 +35,14 @@ from .manifest import AnchorRecord, ManifestStore, validate_checkpoint_id
 from .packfile import PackfileManager
 from .tensors import (
     decode_structure,
+    dtype_element_size,
     dtype_name,
     encode_structure,
     hash_bytes,
     raw_tensor_bytes_view,
     tensor_from_bytes,
 )
+from .transforms import apply_inverse_transform, apply_transform
 
 
 class IntegrityError(Exception):
@@ -71,6 +74,7 @@ class _PendingRecord:
     base_hash: str | None = None
     delta_hash: str | None = None
     chain_len: int = 0
+    transform: str = "none"
 
 
 class TensorAnchorFS:
@@ -209,6 +213,27 @@ class TensorAnchorFS:
             elapsed=time.perf_counter() - t0,
         )
 
+    def _parallel_map(self, func, items):
+        """Run ``func`` over ``items`` with up to ``config.max_workers`` threads.
+
+        hashlib, zstandard and numpy bitops release the GIL, so threads give
+        real parallelism. Results keep the input order (deterministic layout).
+        """
+        items = list(items)
+        if not items:
+            return []
+        try:
+            workers = int(self.config.max_workers)
+        except (TypeError, ValueError):
+            workers = 1
+        workers = max(1, min(workers, len(items)))
+        if workers <= 1:
+            return [func(item) for item in items]
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="tafs-save"
+        ) as executor:
+            return list(executor.map(func, items))
+
     def _save_impl(
         self,
         *,
@@ -229,39 +254,67 @@ class TensorAnchorFS:
         logical_bytes = 0
         ref_count = 0
 
+        # ---- Phase A: zero-copy raw views + parallel content hashing ------
+        tensor_items = []
         for name, tensor in tensors.items():
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError(f"state_dict value for {name!r} is not a torch.Tensor")
             raw_view = raw_tensor_bytes_view(tensor)
-            content_hash = hash_bytes(raw_view)
             raw_size = len(raw_view)
             logical_bytes += raw_size
-            dtype = dtype_name(tensor.dtype)
-            shape = list(tensor.shape)
-            tensors_map[name] = content_hash
+            tensor_items.append(
+                (
+                    name,
+                    raw_view,
+                    raw_size,
+                    tensor.element_size(),
+                    dtype_name(tensor.dtype),
+                    list(tensor.shape),
+                )
+            )
+        hashes = self._parallel_map(lambda item: hash_bytes(item[1]), tensor_items)
 
+        # ---- Phase B: sequential REF/dedup decisions (cheap in-memory) ----
+        existing_hashes = (
+            self.index.anchor_hashes() if self.config.enable_dedup else set()
+        )
+        plan_items = []
+        for item, content_hash in zip(tensor_items, hashes):
+            name, raw_view, raw_size, element_size, dtype, shape = item
+            tensors_map[name] = content_hash
             if content_hash in seen:
                 ref_count += 1
                 continue
             seen.add(content_hash)
-
-            if self.config.enable_dedup and self.index.has_anchor(content_hash):
+            if self.config.enable_dedup and content_hash in existing_hashes:
                 ref_count += 1
                 ref_hashes.add(content_hash)
                 continue
-
-            pending[content_hash] = self._plan_record(
-                content_hash=content_hash,
-                raw_view=raw_view,
-                raw_size=raw_size,
-                dtype=dtype,
-                shape=shape,
-                tensor_name=name,
-                parent_tensors=parent_tensors,
-                parent_anchors=parent_anchors,
-                codec=codec,
-                level=level,
+            plan_items.append(
+                (content_hash, raw_view, raw_size, element_size, dtype, shape, name)
             )
+
+        # ---- Phase C: parallel FULL/DELTA planning + compression ----------
+        if plan_items:
+            def _plan(item):
+                content_hash, raw_view, raw_size, element_size, dtype, shape, name = item
+                rec = self._plan_record(
+                    content_hash=content_hash,
+                    raw_view=raw_view,
+                    raw_size=raw_size,
+                    element_size=element_size,
+                    dtype=dtype,
+                    shape=shape,
+                    tensor_name=name,
+                    parent_tensors=parent_tensors,
+                    parent_anchors=parent_anchors,
+                    codec=codec,
+                    level=level,
+                )
+                return content_hash, rec
+
+            for content_hash, rec in self._parallel_map(_plan, plan_items):
+                pending[content_hash] = rec
 
         # ---- write physical records through adaptive aggregation ----------
         anchors_out: dict[str, dict] = {}
@@ -283,6 +336,7 @@ class TensorAnchorFS:
                     offset=loc.offset,
                     length=loc.length,
                     codec=rec.codec,
+                    transform=rec.transform,
                     base_hash=rec.base_hash,
                     delta_hash=rec.delta_hash,
                     chain_len=rec.chain_len,
@@ -317,6 +371,7 @@ class TensorAnchorFS:
         content_hash: str,
         raw_view: memoryview,
         raw_size: int,
+        element_size: int,
         dtype: str,
         shape: list[int],
         tensor_name: str,
@@ -326,7 +381,10 @@ class TensorAnchorFS:
         level: int,
     ) -> _PendingRecord:
         """Decide FULL vs DELTA (XOR bit-delta) for a new content record."""
-        full_payload = compress(raw_view, codec, level)
+        full_transform = self.config.full_transform if codec != "none" else "none"
+        full_payload = compress(
+            apply_transform(raw_view, element_size, full_transform), codec, level
+        )
 
         if self.config.enable_delta and parent_tensors:
             base_hash = parent_tensors.get(tensor_name)
@@ -341,7 +399,13 @@ class TensorAnchorFS:
                 if chain_len <= self.config.max_delta_chain:
                     base_raw = self._materialize(base_hash, parent_anchors, {})
                     delta_bytes = xor_bytes(base_raw, raw_view)
-                    delta_payload = compress(delta_bytes, codec, level)
+                    delta_transform = (
+                        self.config.delta_transform if codec != "none" else "none"
+                    )
+                    delta_encoded = apply_transform(
+                        delta_bytes, element_size, delta_transform
+                    )
+                    delta_payload = compress(delta_encoded, codec, level)
                     if len(delta_payload) < self.config.delta_alpha * len(full_payload):
                         return _PendingRecord(
                             content_hash=content_hash,
@@ -354,6 +418,7 @@ class TensorAnchorFS:
                             base_hash=base_hash,
                             delta_hash=hash_bytes(delta_bytes),
                             chain_len=chain_len,
+                            transform=delta_transform,
                         )
 
         return _PendingRecord(
@@ -364,6 +429,7 @@ class TensorAnchorFS:
             dtype=dtype,
             shape=shape,
             storage_type="FULL",
+            transform=full_transform,
         )
 
     def _add_anchor_chain(
@@ -423,6 +489,10 @@ class TensorAnchorFS:
         storage_type = a["storage_type"]
         try:
             decoded = decompress(encoded, a["codec"], raw_size=int(a["data_size"]))
+            itemsize = dtype_element_size(a["dtype"])
+            decoded = apply_inverse_transform(
+                decoded, itemsize, a.get("transform", "none")
+            )
         except Exception as exc:
             raise IntegrityError(
                 f"cannot decode payload for {content_hash}: {exc}"
