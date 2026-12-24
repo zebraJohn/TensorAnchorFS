@@ -1,0 +1,4 @@
+torch>=2.4
+numpy>=1.24
+zstandard>=0.21
+pytest>=7.0 

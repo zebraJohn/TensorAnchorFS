@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Local storage / runtime artifacts
+TensorAnchorFS/
+*.manifest.tmp.*
+*.log
+
+# Tooling / IDE
+.claude/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
